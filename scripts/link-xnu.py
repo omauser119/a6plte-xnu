@@ -34,7 +34,21 @@ for component in ('BSDKernel','IOKit','Libkern','Mach','MACFramework','Unsupport
 exports += [config/name for name in ('Unused.exports','Kasan_disabled.exports','Kcov_disabled.exports')]
 aliases=root/'artifacts/all-alias.exp'
 subprocess.run(['sh',str(config/'generate_linker_aliases.sh'),str(aliases),*map(str,exports)],check=True)
-flags += ['-Wl,-alias_list,'+str(aliases)]
+
+# The MacOSX export lists include legacy entry points that this board's
+# configuration does not compile. Recent ld resolves every explicit alias.
+defined_symbols = set()
+for start in range(0, len(objects), 128):
+    symbols = subprocess.check_output(['xcrun', 'nm', '-gUj', *objects[start:start+128]], text=True)
+    defined_symbols.update(symbols.splitlines())
+configured_aliases = []
+for row in aliases.read_text().splitlines():
+    implementation, alias = row.split()
+    if implementation in defined_symbols:
+        configured_aliases.append(f'{implementation}  {alias}\n')
+aliases.write_text(''.join(configured_aliases))
+if configured_aliases:
+    flags += ['-Wl,-alias_list,'+str(aliases)]
 filelist=root/'artifacts/xnu-objects.txt'
 filelist.write_text('\n'.join(objects)+'\n')
 output=root/'artifacts/kernel.a6plte'
