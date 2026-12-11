@@ -78,7 +78,7 @@ void xnu_load(struct platform *p,const void *dtb,struct range image) {
     struct a6_boot_args *args=(void *)(uintptr_t)args_pa; zero(args,sizeof(*args));
     uint64_t freq; __asm__ volatile("mrs %0,cntfrq_el0":"=r"(freq));
     unsigned tree_size=a6_make_adt((void *)(uintptr_t)tree_pa,0x10000,dest,donated,h.span,(uint32_t)freq,
-                                p->rng_seed,p->rng_seed_size,layout.ramdisk,h.ramdisk_bytes);
+                                fb->width,fb->height,p->rng_seed,p->rng_seed_size,layout.ramdisk,h.ramdisk_bytes);
     zero(p->rng_seed,sizeof(p->rng_seed));
     p->rng_seed_size=0;
     if(!tree_size) FAIL("Apple DT overflow");
@@ -88,19 +88,13 @@ void xnu_load(struct platform *p,const void *dtb,struct range image) {
     /* XNU consumes a virtual DT pointer after its bootstrap identity -> KVA transition. */
     args->device_tree=h.virt+tree_pa-dest; args->device_tree_length=tree_size;
 #if A6_ROOT_USERDATA
-    /* The DEVELOPMENT macOS profile otherwise rejects iOS PID1 with
-     * OS_REASON_EXEC / EXEC_EXIT_REASON_WRONG_PLATFORM (9 / 14).
-     * Use XNU's native compatibility switch; keep signature checks intact. */
     /* This standalone port has no AppleMobileFileIntegrity trust-cache
      * service. Use launchd_cache_loader's native unsecure data-cache mode,
      * rather than pretending an Apple trust-cache query authenticated it. */
-    /* Restore the native iOS DOF policy: this kernel's macOS configuration
-     * otherwise advertises lazy user probes through the commpage, making
-     * dyld scan every loaded image's sections before its initializers run. */
-    const char cmd[]="-v debug=0x14 cpus=1 serial=1 startup_debug=1 unentitled_ios_sim_launch=1 launchd_unsecure_cache=1 dtrace_dof_mode=0 rd=a6userdata launchdsuffix=release";
+    const char cmd[]="-v debug=0x14 cpus=1 serial=1 startup_debug=1 launchd_unsecure_cache=1 rd=a6userdata launchdsuffix=release";
     _Static_assert(sizeof(cmd)<=sizeof(args->command_line),"BootArgs command line overflow");
     copy(args->command_line,cmd,sizeof(cmd));
-    a6_fb_puts(fb,"Root: userdata HFS+; PID1: /sbin/launchd\n");
+    a6_fb_puts(fb,"macOS root: userdata HFS+; PID1: /sbin/launchd\n");
 #else
     const char cmd[]="-v debug=0x14 cpus=1 serial=1 startup_debug=1";
     const char root_cmd[]="-v debug=0x14 cpus=1 serial=1 startup_debug=1 rd=md0";

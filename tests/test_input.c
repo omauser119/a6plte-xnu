@@ -107,17 +107,26 @@ int main(void) {
     h.regs[A6_INPUT_SPMI][0]=0x20010000;h.regs[A6_INPUT_SPMI][(0x800+3*4)/4]=8u<<8;
     h.regs[A6_INPUT_TLMM][(85*0x1000+4)/4]=1;
     struct a6_input s;struct a6_input_bus bus={&h,read_reg,write_reg,time_us,delay};
+    /* The macOS profile leaves the touch controller, clocks and pins untouched. */
+    assert(!a6_input_init(&s,&bus,false) && !s.touch_ready && s.pon_ready);
+    assert(!h.now && !h.tx_count);
+    assert(!h.regs[A6_INPUT_GCC][0x45004/4] && !h.regs[A6_INPUT_QUP][4/4]);
+    assert(!h.regs[A6_INPUT_TLMM][139*0x1000/4]);
+    h.regs[A6_INPUT_TLMM][(85*0x1000+4)/4]=0;
+    assert(!a6_input_poll(&s) && !a6_input_poll(&s) && a6_input_poll(&s)==2);
+    assert(!h.tx_count && !s.changed);
+    h.regs[A6_INPUT_TLMM][(85*0x1000+4)/4]=1;
     /* A NACK left by an earlier transaction must be acknowledged before probe. */
     h.regs[A6_INPUT_QUP][0x404/4]=8;h.regs[A6_INPUT_QUP][0x1c/4]=4;
-    int initial=a6_input_init(&s,&bus);
+    int initial=a6_input_init(&s,&bus,true);
     if(initial)fprintf(stderr,"probe failure cmd %x reg %08x value %08x\n",s.command,s.error_register,s.error_value);
     assert(!initial && s.touch_ready && s.pon_ready && s.pon_channel==3 && !h.early_resets);
     h.service_only=1; /* No MAX_OUTPUT_DONE: FIFO completion uses SERVICE. */
-    assert(!a6_input_init(&s,&bus) && s.touch_ready && !h.early_resets);
+    assert(!a6_input_init(&s,&bus,true) && s.touch_ready && !h.early_resets);
     h.stale_service=1;
-    assert(!a6_input_init(&s,&bus) && s.touch_ready && !h.pending_pauses);
+    assert(!a6_input_init(&s,&bus,true) && s.touch_ready && !h.pending_pauses);
     h.stale_service=0;h.done_full=1;h.rx_service_only=1;
-    assert(!a6_input_init(&s,&bus) && s.touch_ready && !h.early_resets);
+    assert(!a6_input_init(&s,&bus,true) && s.touch_ready && !h.early_resets);
     h.done_full=h.rx_service_only=0;
     assert(s.max_x==4095 && s.max_y==4095);
     contact(h.events[0],1,1,900,1500,1);contact(h.events[1],10,1,300,1000,0);h.event_count=2;
@@ -150,16 +159,16 @@ int main(void) {
     for(unsigned byte=0;byte<256;++byte) {uint8_t e[8]={(uint8_t)byte};a6_input_decode(&s,e);}
     uint32_t reg,value,cmd;
     h.core_error=4;h.cleanup_timeout=1;
-    assert(a6_input_init(&s,&bus)==-1 && !s.touch_ready);
+    assert(a6_input_init(&s,&bus,true)==-1 && !s.touch_ready);
     a6_input_probe_status(&reg,&value,&cmd);
     assert(reg==0x0200001c && value==4 && cmd==0x60); /* Cleanup must not hide the FIFO error. */
     h.core_error=0;h.cleanup_timeout=0;h.bad_boot=1;
-    assert(a6_input_init(&s,&bus)==-1 && !s.touch_ready);
+    assert(a6_input_init(&s,&bus,true)==-1 && !s.touch_ready);
     a6_input_probe_status(&reg,&value,&cmd);
     assert(reg==0x05000055 && value==0x10 && cmd==0x55);
     h.bad_boot=0;
     h.reset_timeout=1;h.event_count=h.event_at=0;uint64_t before=h.now;
-    assert(a6_input_init(&s,&bus)==-1 && !s.touch_ready && h.now-before<160000);
+    assert(a6_input_init(&s,&bus,true)==-1 && !s.touch_ready && h.now-before<160000);
     for(unsigned i=0;i<5;++i)free(h.regs[i]);
     puts("PASS: QUP FIFO service unmasked, stale SERVICE while output pending, delayed STOP, lagging DONE, sensor application startup order, repeated START/tagged FIFO, touch decode/slots/release, bounded timeout, read-only PON, button debounce and Apple HID wire bounds");
 }

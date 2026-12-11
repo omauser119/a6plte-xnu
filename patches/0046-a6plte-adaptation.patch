@@ -1,5 +1,7 @@
---- a/iokit/Kernel/arm/A6Framebuffer.cpp
-+++ b/iokit/Kernel/arm/A6Framebuffer.cpp
+diff --git i/iokit/Kernel/arm/A6Framebuffer.cpp w/iokit/Kernel/arm/A6Framebuffer.cpp
+index abec666..257436b 100644
+--- i/iokit/Kernel/arm/A6Framebuffer.cpp
++++ w/iokit/Kernel/arm/A6Framebuffer.cpp
 @@ -1,7 +1,6 @@
  /*
 - * Built-in IOMobileFramebuffer for A6PLTE: the ABL's continuous-splash
@@ -10,7 +12,17 @@
   *
   * IOMobileFramebuffer.framework (iOS 16.7) counts /arm-io children with
   * device_type "display-subsystem", waits for that many services matching
-@@ -24,10 +23,9 @@
+@@ -17,17 +16,16 @@
+  *      +0x104 enabled layer mask
+  *   6  SwapWait, 7 GetID, 8 GetDisplaySize -> [w, h], 18 IsMainDisplay,
+  *   28 GetDotPitch, 72 Enable/DisableNotifications [func, refcon, type, 0]
+- * Everything else is accepted and logged once.
++ * Optional queries without software equivalents return zeroed results.
+  *
+- * SwapEnd copies the enabled layers' surfaces into the panel memory (no
+- * scaling, CPU copy). Vsync (notification type 5) is a 60 Hz timer that
++ * SwapEnd queues the enabled layers for CPU copy into the BGRA shadow.
++ * Vsync (notification type 5) is a 60 Hz timer that
   * sends (count, mach_absolute_time, 0) as 32-bit halves to clients that
   * enabled it, through the port they registered (IOConnectSetNotificationPort).
   *
@@ -58,7 +70,7 @@
  
  enum {
  	kA6FBGetLayerDefaultSurface  = 3,
-@@ -54,6 +76,8 @@
+@@ -54,15 +76,21 @@ enum {
  	kA6FBIsMainDisplay           = 18,
  	kA6FBGetDotPitch             = 28,
  	kA6FBNotifications           = 72,
@@ -66,13 +78,14 @@
 +	kA6FBGetBlock                = 79,
  };
  
++#define A6PLTE_FB_SWAP_REC_VENTURA       0x468
  #define A6PLTE_FB_SWAP_REC_SIZE          0x46c
-@@ -61,8 +85,11 @@
+ #define A6PLTE_FB_LAYERS                 4
  #define A6PLTE_FB_NOTIFY_TYPES           8
  #define A6PLTE_FB_NOTIFY_VSYNC           5
  #define A6PLTE_FB_VSYNC_US               16667
 -#define A6PLTE_FB_DOT_PITCH              395     /* ppi, 6.67" 1080x2400 */
-+#define A6PLTE_FB_DOT_PITCH              411     /* ppi, Galaxy A6+ 6-inch 1080x2220 */
++#define A6PLTE_FB_DOT_PITCH              411     /* 1080x2220 on the A6+ 6-inch panel */
  #define A6PLTE_FB_FORMAT_BGRA            0x42475241
 +#define A6PLTE_FB_TIMING_ID              1
 +#define A6PLTE_FB_COLOR_ID               1
@@ -80,7 +93,21 @@
  
  class IOMobileFramebuffer : public IOService {
  	OSDeclareDefaultStructors(IOMobileFramebuffer);
-@@ -75,27 +102,36 @@
+@@ -72,30 +100,52 @@ OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
+ 
+ class IOMobileFramebufferUserClient;
+ 
++struct A6FramebufferFrame {
++	uint8_t record[A6PLTE_FB_SWAP_REC_SIZE];
++	A6Surface *layers[A6PLTE_FB_LAYERS];
++};
++
++static void
++a6_release_frame(A6FramebufferFrame &frame)
++{
++	for (auto &surface : frame.layers) OSSafeReleaseNULL(surface);
++}
++
  class AppleCLCD : public IOMobileFramebuffer {
  	OSDeclareDefaultStructors(AppleCLCD);
  
@@ -89,6 +116,7 @@
 -	uint64_t            fVsyncCount;
 +	IOWorkLoop         *fWorkLoop=nullptr;
 +	IOTimerEventSource *fVsync=nullptr;
++	bool                fTimerAttached=false;
 +	uint64_t            fVsyncCount=0;
  
  	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
@@ -105,31 +133,32 @@
 -	bool          fConsolePaused;
 +	uint64_t      fPhys=0;
 +	uint32_t      fWidth=0, fHeight=0, fRowBytes=0;
-+	uintptr_t     fPixels=0;          /* kernel mapping of the panel memory */
-+	IOMemoryMap  *fMap=nullptr;
-+	A6Surface *fSurface=nullptr;         /* the panel memory as an IOSurface */
++	uintptr_t     fPixels=0;               /* kernel mapping of the BGRA shadow */
++	A6Surface    *fSurface=nullptr;
 +	IOLock       *fLock=nullptr;            /* swaps and client list */
 +	OSArray      *fClients=nullptr;
 +	uint32_t      fSwapID=0;
 +	bool          fConsolePaused=false;
 +	/* Queue/timer fields from upstream 0056. */
-+	uint8_t       fPending[A6PLTE_FB_SWAP_REC_SIZE]={};
++	A6FramebufferFrame fPending={};
 +	bool          fDirty=false;
 +	uint32_t      fFlushTicks=6;
 +	bool          fGUIClient=false;
 +	struct a6_scanout fPanel={};
  
  	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free() APPLE_KEXT_OVERRIDE;
 +	bool publishModes();
  	void addClient(IOMobileFramebufferUserClient *client);
  	void removeClient(IOMobileFramebufferUserClient *client);
  	void swap(const uint8_t *rec);
-+	void present(const uint8_t *rec);
++	void present(const A6FramebufferFrame &frame);
 +	void scanout();
  };
  
  OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
-@@ -104,11 +140,12 @@
+@@ -104,11 +154,12 @@ class IOMobileFramebufferUserClient : public IOUserClient {
  	OSDeclareDefaultStructors(IOMobileFramebufferUserClient);
  
  public:
@@ -147,7 +176,7 @@
  
  	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
  	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
-@@ -123,26 +160,96 @@
+@@ -123,60 +174,164 @@ public:
  
  OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
  
@@ -251,8 +280,9 @@
  	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
  	fWorkLoop = IOWorkLoop::workLoop();
  	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
-@@ -151,17 +258,23 @@
- 		OSSafeReleaseNULL(fWorkLoop);
+ 		IOLog("A6PLTE FB: setup failed\n");
+-		OSSafeReleaseNULL(fSurface);    /* stays published: also held by the table */
+-		OSSafeReleaseNULL(fWorkLoop);
  		return false;
  	}
 +	if (!publishModes()) return false;
@@ -261,6 +291,7 @@
  		IOLog("A6PLTE FB: no vsync timer\n");
  		return false;
  	}
++	fTimerAttached = true;
 +	uint32_t hz = 10;
 +	PE_parse_boot_argn("a6_fb_hz", &hz, sizeof(hz));
 +	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
@@ -275,7 +306,36 @@
  	IOLog("A6PLTE FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u\n",
  	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id);
  	return true;
-@@ -171,12 +284,14 @@
+ }
+ 
++void
++AppleCLCD::stop(IOService *provider)
++{
++	if (fTimerAttached) {
++		fWorkLoop->removeEventSource(fVsync);
++		fVsync->cancelTimeout();
++		fTimerAttached = false;
++	}
++	IOService::stop(provider);
++}
++
++void
++AppleCLCD::free()
++{
++	if (fTimerAttached) {
++		fWorkLoop->removeEventSource(fVsync);
++		fVsync->cancelTimeout();
++	}
++	OSSafeReleaseNULL(fVsync);
++	OSSafeReleaseNULL(fWorkLoop);
++	a6_release_frame(fPending);
++	if (fSurface != NULL) a6_surface_unpublish(fSurface);
++	OSSafeReleaseNULL(fClients);
++	if (fLock != NULL) IOLockFree(fLock);
++	IOService::free();
++}
++
+ void
  AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  {
  	AppleCLCD *fb = (AppleCLCD *)owner;
@@ -284,60 +344,51 @@
  	uint64_t count = ++fb->fVsyncCount;
 +	a6_fb_count(A6_FB_VSYNC);
  	uint64_t values[6] = {
-+		(uint32_t)now, (uint32_t)(now >> 32),
-+		(uint32_t)now, (uint32_t)(now >> 32),
- 		(uint32_t)count, (uint32_t)(count >> 32),
--		(uint32_t)now, (uint32_t)(now >> 32),
+-		(uint32_t)count, (uint32_t)(count >> 32),
+ 		(uint32_t)now, (uint32_t)(now >> 32),
 -		0, 0,
++		(uint32_t)now, (uint32_t)(now >> 32),
++		(uint32_t)count, (uint32_t)(count >> 32),
  	};
  
  	IOLockLock(fb->fLock);
-@@ -185,7 +300,21 @@
+@@ -185,7 +340,19 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  		    (IOMobileFramebufferUserClient *)fb->fClients->getObject(i);
  		client->notify(A6PLTE_FB_NOTIFY_VSYNC, values, 6);
  	}
 +	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
-+	uint8_t *rec = NULL;
++	A6FramebufferFrame frame;
 +	if (flush) {
-+		rec = (uint8_t *)IOMallocData(A6PLTE_FB_SWAP_REC_SIZE);
-+		if (rec != NULL) {
-+			memcpy(rec, fb->fPending, A6PLTE_FB_SWAP_REC_SIZE);
-+			fb->fDirty = false;
-+		}
++		frame = fb->fPending;
++		bzero(fb->fPending.layers, sizeof(fb->fPending.layers));
++		fb->fDirty = false;
 +	}
  	IOLockUnlock(fb->fLock);
-+	if (rec != NULL) {
-+		fb->present(rec);
-+		IOFreeData(rec, A6PLTE_FB_SWAP_REC_SIZE);
++	if (flush) {
++		fb->present(frame);
++		a6_release_frame(frame);
 +	}
 +	if ((count % fb->fFlushTicks) == 0) fb->scanout();
  	sender->setTimeoutUS(A6PLTE_FB_VSYNC_US);
  }
  
-@@ -216,23 +345,25 @@
+@@ -216,85 +383,89 @@ get32(const uint8_t *p, uint32_t off)
  	return v;
  }
  
 -static uint32_t a6_fb_swaps_logged;
  
- /* Copy each enabled layer's surface into the panel memory (no scaling). */
+-/* Copy each enabled layer's surface into the panel memory (no scaling). */
++/* Queue the latest frame for the software scanout timer. */
  void
  AppleCLCD::swap(const uint8_t *rec)
  {
-+	/* Upstream 0056: keep the latest record and copy at the display rate. */
-+	IOLockLock(fLock);
-+	memcpy(fPending, rec, A6PLTE_FB_SWAP_REC_SIZE);
-+	fDirty = true;
-+	a6_fb_count(A6_FB_SWAP);
-+	IOLockUnlock(fLock);
-+}
-+
-+void
-+AppleCLCD::present(const uint8_t *rec)
-+{
-+	if (a6_xnu_graphics_stopped()) return;
++	/* Resolve the surface IDs while submitting the frame. A client can
++	 * release a surface or reuse its ID before the next presentation tick. */
++	A6FramebufferFrame frame = {};
++	memcpy(frame.record, rec, sizeof(frame.record));
  	uint32_t mask = get32(rec, 0x104);
- 
+-
 -	if (!fConsolePaused) {
 -		int quiet = 0;
 -		fConsolePaused = true;
@@ -346,14 +397,66 @@
 -			PE_current_console(&video);
 -			PE_initialize_console(&video, kPEDisableScreen);
 -		}
--	}
++	for (uint32_t layer = 0; layer < A6PLTE_FB_LAYERS; ++layer) {
++		if (mask & (1u << layer)) frame.layers[layer] = a6_surface_copy(get32(rec, 0x54 + 4 * layer));
+ 	}
  
- 	for (uint32_t layer = 0; layer < A6PLTE_FB_LAYERS; layer++) {
- 		uint32_t id = get32(rec, 0x54 + 4 * layer);
-@@ -246,13 +377,7 @@
- 			continue;
- 		}
- 		A6Surface *s = a6_surface_copy(id);
+-	for (uint32_t layer = 0; layer < A6PLTE_FB_LAYERS; layer++) {
+-		uint32_t id = get32(rec, 0x54 + 4 * layer);
++	IOLockLock(fLock);
++	A6FramebufferFrame superseded = fPending;
++	fPending = frame;
++	fDirty = true;
++	a6_fb_count(A6_FB_SWAP);
++	IOLockUnlock(fLock);
++	a6_release_frame(superseded);
++}
++
++void
++AppleCLCD::present(const A6FramebufferFrame &frame)
++{
++	if (a6_xnu_graphics_stopped()) return;
++	const uint8_t *rec = frame.record;
++
++	struct a6_scanout target = {(uint8_t *)fPixels, fSurface->allocSize,
++	    fWidth, fHeight, fRowBytes, A6_BGRA, 0};
++
++	for (uint32_t layer = 0; layer < A6PLTE_FB_LAYERS; ++layer) {
++		A6Surface *surface = frame.layers[layer];
++		if (surface == NULL || surface == fSurface || surface->memory == NULL ||
++		    surface->elementWidth != 1 || surface->elementHeight != 1 ||
++		    surface->bytesPerElement != 4) continue;
++		uint32_t format = surface->pixelFormat;
++		if (format == 0) format = A6_BGRA;
++		if (format != A6_BGRA && format != A6_RGBA && format != A6_ARGB) continue;
++
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+ 		const uint8_t *b = rec + 0xc4 + 16 * layer;
+-		int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
+-		int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
+-		int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
++		struct a6_rect from = {(int32_t)get32(a, 0), (int32_t)get32(a, 4),
++		    (int32_t)get32(a, 8), (int32_t)get32(a, 12)};
++		struct a6_rect to = {(int32_t)get32(b, 0), (int32_t)get32(b, 4),
++		    (int32_t)get32(b, 8), (int32_t)get32(b, 12)};
++		if (to.width == 0 && to.height == 0) {
++			to.width = surface->width;
++			to.height = surface->height;
++		}
++		if (from.width == 0 && from.height == 0) {
++			from.width = to.width;
++			from.height = to.height;
++		}
++		struct a6_scanout source = {(uint8_t *)surface->kernelAddress(), surface->memory->getLength(),
++		    surface->width, surface->height, surface->bytesPerRow, format, surface->offset};
++		if (a6_scanout_blit(&source, from, &target, to, 0, NULL)) a6_fb_count(A6_FB_LAYER_COPY);
++	}
++}
+ 
+-		if (!(mask & (1u << layer)) || id == 0) {
+-			continue;
+-		}
+-		A6Surface *s = a6_surface_copy(id);
 -		if (a6_fb_swaps_logged < 16) {
 -			a6_fb_swaps_logged++;
 -			IOLog("A6PLTE FB: swap %u layer %u surface %u %ux%u fmt 0x%x bpr %u a %d,%d %ux%u b %d,%d %dx%d\n",
@@ -361,20 +464,48 @@
 -			    s ? s->pixelFormat : 0, s ? s->bytesPerRow : 0, sx, sy, get32(a, 8),
 -			    get32(a, 12), dx, dy, w, h);
 -		}
-+
- 		if (s == NULL || s == fSurface) {
- 			OSSafeReleaseNULL(s);
- 			continue;
-@@ -293,8 +418,34 @@
- 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
- 				    (size_t)w * 4);
- 			}
-+			a6_fb_count(A6_FB_LAYER_COPY);
- 		}
- 		s->release();
-+	}
-+}
-+
+-		if (s == NULL || s == fSurface) {
+-			OSSafeReleaseNULL(s);
+-			continue;
+-		}
+-		uintptr_t src = s->kernelAddress();
+-		uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
+-		if (w <= 0 || h <= 0) {
+-			w = (int32_t)s->width;
+-			h = (int32_t)s->height;
+-		}
+-		if (sx < 0 || sy < 0) {
+-			sx = sy = 0;
+-		}
+-		if (dx < 0 || dy < 0) {
+-			dx = dy = 0;
+-		}
+-		if (w > (int32_t)s->width - sx) {
+-			w = (int32_t)s->width - sx;
+-		}
+-		if (h > (int32_t)s->height - sy) {
+-			h = (int32_t)s->height - sy;
+-		}
+-		if (w > (int32_t)fWidth - dx) {
+-			w = (int32_t)fWidth - dx;
+-		}
+-		if (h > (int32_t)fHeight - dy) {
+-			h = (int32_t)fHeight - dy;
+-		}
+-		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
+-		    (uint64_t)(sx + w) * 4;
+-		if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
+-		    s->memory == NULL || last > s->memory->getLength()) {
+-			src = 0;
+-		}
+-		if (src != 0 && bpe == 4) {
+-			for (int32_t y = 0; y < h; y++) {
+-				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+-				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+-				    (size_t)w * 4);
+-			}
+-		}
+-		s->release();
 +void
 +AppleCLCD::scanout()
 +{
@@ -400,20 +531,20 @@
  	}
  }
  
-@@ -315,6 +466,12 @@
+@@ -315,6 +486,12 @@ IOMobileFramebufferUserClient::start(IOService *provider)
  	if (fFB == NULL || !IOUserClient::start(provider)) {
  		return false;
  	}
 +	char name[32]={};
 +	proc_selfname(name, sizeof(name));
-+	if (!strcmp(name, "backboardd") || !strcmp(name, "SpringBoard")) {
++	if (!strcmp(name, "WindowServer") || !strcmp(name, "backboardd") || !strcmp(name, "SpringBoard")) {
 +		IOLockLock(fFB->fLock);fFB->fGUIClient=true;IOLockUnlock(fFB->fLock);
 +		a6_fb_count(A6_FB_GUI_OPEN);
 +	}
  	fFB->addClient(this);
  	return true;
  }
-@@ -324,12 +481,16 @@
+@@ -324,12 +501,16 @@ IOMobileFramebufferUserClient::clientClose(void)
  {
  	if (fFB != NULL) {
  		fFB->removeClient(this);
@@ -434,7 +565,7 @@
  		}
  	}
  	terminate();
-@@ -337,13 +498,15 @@
+@@ -337,13 +518,15 @@ IOMobileFramebufferUserClient::clientClose(void)
  }
  
  IOReturn
@@ -453,7 +584,7 @@
  	IOLockUnlock(fFB->fLock);
  	if (old != MACH_PORT_NULL) {
  		releaseNotificationPort(old);
-@@ -357,16 +520,19 @@
+@@ -357,16 +540,19 @@ IOMobileFramebufferUserClient::notify(uint32_t type, const uint64_t *values, uin
  {
  	OSAsyncReference64 ref;
  
@@ -476,36 +607,53 @@
  
  IOReturn
  IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
-@@ -379,7 +545,9 @@
+@@ -379,7 +565,13 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  
  	switch (selector) {
  	case kA6FBGetLayerDefaultSurface:
++		if (args->scalarOutputCount == 0) return kIOReturnBadArgument;
 +		a6_fb_count(A6_FB_DEFAULT_REQUEST);
  		out[0] = a6_surface_port_in_task(fFB->fSurface, fTask);
-+		if (!out[0]) a6_fb_count(A6_FB_DEFAULT_FAILED);
++		if (!out[0]) {
++			a6_fb_count(A6_FB_DEFAULT_FAILED);
++			return kIOReturnNoResources;
++		}
  		outCount = 1;
  		break;
  	case kA6FBSwapBegin:
-@@ -393,6 +561,7 @@
- 		if (args->structureInputDescriptor != NULL ||
- 		    args->structureInputSize < A6PLTE_FB_SWAP_REC_SIZE) {
+@@ -389,13 +581,16 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		outCount = 1;
+ 		break;
+ 	case kA6FBSwapEnd: {
+-		uint8_t rec[A6PLTE_FB_SWAP_REC_SIZE];
+-		if (args->structureInputDescriptor != NULL ||
+-		    args->structureInputSize < A6PLTE_FB_SWAP_REC_SIZE) {
++		/* Ventura sends 0x468 bytes. The fields used here have the same
++		 * offsets in the 0x46c record from the iOS 16 client. */
++		uint8_t rec[A6PLTE_FB_SWAP_REC_SIZE] = {};
++		if (args->structureInputDescriptor != NULL || args->structureInput == NULL ||
++		    args->structureInputSize < A6PLTE_FB_SWAP_REC_VENTURA) {
  			ret = kIOReturnBadArgument;
 +			a6_fb_count(A6_FB_SWAP_REJECT);
  			break;
  		}
- 		memcpy(rec, args->structureInput, sizeof(rec));
-@@ -414,6 +583,10 @@
+-		memcpy(rec, args->structureInput, sizeof(rec));
++		memcpy(rec, args->structureInput, MIN(args->structureInputSize, sizeof(rec)));
+ 		fFB->swap(rec);
  		break;
- 	case kA6FBGetDotPitch:
+ 	}
+@@ -416,6 +611,10 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  		out[0] = A6PLTE_FB_DOT_PITCH;
-+		outCount = 1;
-+		break;
-+	case kA6FBGetCurrentAbsoluteTime:
-+		out[0] = mach_absolute_time();
  		outCount = 1;
  		break;
++	case kA6FBGetCurrentAbsoluteTime:
++		out[0] = mach_absolute_time();
++		outCount = 1;
++		break;
  	case kA6FBNotifications:
-@@ -423,10 +596,7 @@
+ 		if (args->scalarInputCount >= 3 && args->scalarInput[2] < A6PLTE_FB_NOTIFY_TYPES) {
+ 			uint32_t type = (uint32_t)args->scalarInput[2];
+@@ -423,10 +622,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  			fFunc[type] = args->scalarInput[0];
  			fRefcon[type] = args->scalarInput[1];
  			IOLockUnlock(fFB->fLock);
@@ -517,7 +665,7 @@
  		}
  		break;
  	case kA6FBSwapWait:
-@@ -439,17 +609,13 @@
+@@ -439,17 +635,13 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
  	}
  	if (args->structureOutputDescriptor == NULL && args->structureOutput != NULL) {
  		bzero(args->structureOutput, args->structureOutputSize);
@@ -525,25 +673,25 @@
 -	if (selector >= 64 || !(a6_fb_logged & (1ULL << selector))) {
 -		if (selector < 64) {
 -			a6_fb_logged |= 1ULL << selector;
--		}
++		if (selector == kA6FBGetBlock && args->scalarInputCount >= 1 &&
++		    args->scalarInput[0] == 0x40 && args->structureOutputSize >= 12) {
++			const uint32_t ids[2] = { A6PLTE_FB_COLOR_ID, A6PLTE_FB_TIMING_ID };
++			memcpy((uint8_t *)args->structureOutput + 4, ids, sizeof(ids));
+ 		}
 -		char name[32];
 -		proc_selfname(name, sizeof(name));
 -		IOLog("A6PLTE FB: %s sel %u in %u/%u out %u/%u -> 0x%x\n", name, selector,
 -		    args->scalarInputCount, args->structureInputSize,
 -		    args->scalarOutputCount, args->structureOutputSize, ret);
--	}
-+		if (selector == kA6FBGetBlock && args->scalarInputCount >= 1 &&
-+		    args->scalarInput[0] == 0x40 && args->structureOutputSize >= 12) {
-+			const uint32_t ids[2] = { A6PLTE_FB_COLOR_ID, A6PLTE_FB_TIMING_ID };
-+			memcpy((uint8_t *)args->structureOutput + 4, ids, sizeof(ids));
-+		}
-+	}
+ 	}
 +
  	return ret;
  }
  #endif /* A6PLTE */
---- a/iokit/Kernel/arm/A6Surface.cpp
-+++ b/iokit/Kernel/arm/A6Surface.cpp
+diff --git i/iokit/Kernel/arm/A6Surface.cpp w/iokit/Kernel/arm/A6Surface.cpp
+index 3dc66e0..852f1da 100644
+--- i/iokit/Kernel/arm/A6Surface.cpp
++++ w/iokit/Kernel/arm/A6Surface.cpp
 @@ -39,6 +39,7 @@
  #include <libkern/c++/OSNumber.h>
  #include <libkern/c++/OSUnserialize.h>
@@ -552,7 +700,7 @@
  
  enum {
  	kA6SurfaceCreate             = 0,
-@@ -71,7 +72,6 @@
+@@ -71,7 +72,6 @@ static IOLock       *a6_surface_lock;
  static A6Surface *a6_surface_table[A6PLTE_SURFACE_MAX_ID];
  static uint32_t      a6_surface_users[A6PLTE_SURFACE_MAX_ID];
  static uint32_t      a6_surface_next_id = 1;
@@ -560,7 +708,7 @@
  static uint64_t      a6_surface_wired;       /* bytes of buffer surfaces */
  #define A6PLTE_SURFACE_WIRED_MAX         (1536ull << 20)
  
-@@ -189,6 +189,7 @@
+@@ -189,6 +189,7 @@ a6_surface_init_lock(void)
  {
  	if (a6_surface_lock == NULL) {
  		IOLock *lock = IOLockAlloc();
@@ -568,7 +716,7 @@
  		if (!OSCompareAndSwapPtr(NULL, lock, &a6_surface_lock)) {
  			IOLockFree(lock);
  		}
-@@ -199,6 +200,7 @@
+@@ -199,6 +200,7 @@ static A6Surface *
  a6_surface_alloc(void)
  {
  	a6_surface_init_lock();
@@ -576,7 +724,7 @@
  	A6Surface *s = OSTypeAlloc(A6Surface);
  	if (s == NULL || !s->init()) {
  		OSSafeReleaseNULL(s);
-@@ -239,8 +241,21 @@
+@@ -239,8 +241,21 @@ a6_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
  	s->elementWidth = s->elementHeight = 1;
  	s->pixelFormat = pixelFormat;
  	s->allocSize = (uint32_t)round_page(bytesPerRow * height);
@@ -600,7 +748,21 @@
  	if (s->memory == NULL || !a6_surface_publish(s)) {
  		s->release();
  		return NULL;
-@@ -260,7 +275,7 @@
+@@ -248,6 +263,13 @@ a6_surface_create_physical(uint64_t phys, uint32_t width, uint32_t height,
+ 	return s;
+ }
+ 
++void
++a6_surface_unpublish(A6Surface *surface)
++{
++	a6_surface_put(surface);
++	surface->release();
++}
++
+ mach_port_name_t
+ a6_surface_port_in_task(A6Surface *s, task_t task)
+ {
+@@ -260,7 +282,7 @@ static uint32_t
  a6_dict_u32(OSDictionary *dict, const char *key, uint32_t def)
  {
  	OSNumber *n = OSDynamicCast(OSNumber, dict->getObject(key));
@@ -609,7 +771,7 @@
  }
  
  static uint32_t
-@@ -281,6 +296,9 @@
+@@ -281,6 +303,9 @@ static IOReturn
  a6_surface_layout(A6Surface *s, OSDictionary *props)
  {
  	uint64_t end;
@@ -619,7 +781,7 @@
  
  	s->width = a6_dict_u32(props, "IOSurfaceWidth", 0);
  	s->height = a6_dict_u32(props, "IOSurfaceHeight", 0);
-@@ -314,6 +332,9 @@
+@@ -314,6 +339,9 @@ a6_surface_layout(A6Surface *s, OSDictionary *props)
  			if (pd == NULL) {
  				return kIOReturnBadArgument;
  			}
@@ -629,7 +791,7 @@
  			p->width = a6_dict_u32(pd, "IOSurfacePlaneWidth", s->width);
  			p->height = a6_dict_u32(pd, "IOSurfacePlaneHeight", s->height);
  			p->bytesPerElement = (uint16_t)a6_dict_u32(pd, "IOSurfacePlaneBytesPerElement", 1);
-@@ -328,6 +349,9 @@
+@@ -328,6 +356,9 @@ a6_surface_layout(A6Surface *s, OSDictionary *props)
  			p->offset = a6_dict_u32(pd, "IOSurfacePlaneOffset", (uint32_t)next);
  			p->size = a6_dict_u32(pd, "IOSurfacePlaneSize",
  			    p->bytesPerRow * a6_div_up(p->height, p->elementHeight));
@@ -639,7 +801,7 @@
  			next = round_page((uint64_t)p->offset + p->size);
  			if ((uint64_t)p->offset + p->size > end) {
  				end = (uint64_t)p->offset + p->size;
-@@ -353,10 +377,10 @@
+@@ -353,10 +384,10 @@ class A6SurfaceRef : public OSObject {
  	OSDeclareDefaultStructors(A6SurfaceRef);
  
  public:
@@ -654,7 +816,47 @@
  
  	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
  	void free() APPLE_KEXT_OVERRIDE;
-@@ -393,18 +417,19 @@
+@@ -377,34 +408,55 @@ A6SurfaceRef::free()
+ 	OSObject::free();
+ }
+ 
+-class IOCoreSurfaceRoot : public IOService {
+-	OSDeclareDefaultStructors(IOCoreSurfaceRoot);
++class IOSurfaceRoot : public IOService {
++	OSDeclareDefaultStructors(IOSurfaceRoot);
+ 
+ public:
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	bool compareName(OSString *name, OSString **matched) const APPLE_KEXT_OVERRIDE;
+ };
+ 
+-OSDefineMetaClassAndStructors(IOCoreSurfaceRoot, IOService);
++OSDefineMetaClassAndStructors(IOSurfaceRoot, IOService);
++
++class IOCoreSurfaceRoot : public IOSurfaceRoot {
++	OSDeclareDefaultStructors(IOCoreSurfaceRoot);
++};
++
++OSDefineMetaClassAndStructors(IOCoreSurfaceRoot, IOSurfaceRoot);
+ 
+ bool
+-IOCoreSurfaceRoot::start(IOService *provider)
++IOSurfaceRoot::compareName(OSString *name, OSString **matched) const
++{
++	if (name == NULL || !name->isEqualTo("IOSurfaceRoot")) {
++		return IOService::compareName(name, matched);
++	}
++	if (matched != NULL) {
++		name->retain();
++		*matched = name;
++	}
++	return true;
++}
++
++bool
++IOSurfaceRoot::start(IOService *provider)
+ {
+ 	if (!IOService::start(provider)) {
  		return false;
  	}
  	a6_surface_init_lock();
@@ -678,7 +880,7 @@
  
  	A6SurfaceRef *findRef(uint32_t id, unsigned int *index);
  	IOReturn addRef(A6Surface *s, A6SurfaceRef **refOut, bool *existing);
-@@ -428,20 +453,8 @@
+@@ -428,20 +480,8 @@ public:
  
  OSDefineMetaClassAndStructors(IOSurfaceRootUserClient, IOUserClient);
  
@@ -700,7 +902,7 @@
  
  bool
  IOSurfaceRootUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
-@@ -510,6 +523,7 @@
+@@ -510,6 +550,7 @@ IOSurfaceRootUserClient::addRef(A6Surface *s, A6SurfaceRef **refOut, bool *exist
  	IOLockLock(fLock);
  	A6SurfaceRef *ref = findRef(s->id, NULL);
  	if (ref != NULL && ref->surface == s) {
@@ -708,7 +910,7 @@
  		IOLockUnlock(fLock);
  		a6_surface_put(s);
  		*refOut = ref;
-@@ -536,6 +550,7 @@
+@@ -536,6 +577,7 @@ IOSurfaceRootUserClient::addRef(A6Surface *s, A6SurfaceRef **refOut, bool *exist
  	IOLockLock(fLock);
  	A6SurfaceRef *raced = findRef(s->id, NULL);
  	if (raced != NULL && raced->surface == s) {
@@ -716,7 +918,7 @@
  		/* Another thread mapped it meanwhile: count there, drop ours. */
  		raced->count++;
  		IOLockUnlock(fLock);
-@@ -545,7 +560,6 @@
+@@ -545,7 +587,6 @@ IOSurfaceRootUserClient::addRef(A6Surface *s, A6SurfaceRef **refOut, bool *exist
  	}
  	fRefs->setObject(ref);
  	IOLockUnlock(fLock);
@@ -724,7 +926,18 @@
  	*refOut = ref;
  	return kIOReturnSuccess;
  }
-@@ -639,6 +653,7 @@
+@@ -606,7 +647,9 @@ a6_struct_out(IOExternalMethodArguments *args, const void *buf, uint32_t len)
+ 		if (len > args->structureOutputDescriptor->getLength()) {
+ 			return kIOReturnNoSpace;
+ 		}
+-		args->structureOutputDescriptor->writeBytes(0, buf, len);
++		if (args->structureOutputDescriptor->writeBytes(0, buf, len) != len) {
++			return kIOReturnVMError;
++		}
+ 		args->structureOutputDescriptorSize = len;
+ 		return kIOReturnSuccess;
+ 	}
+@@ -639,6 +682,7 @@ IOSurfaceRootUserClient::returnSurface(A6Surface *s, IOExternalMethodArguments *
  		ret = a6_struct_out(args, out, A6PLTE_SURFACE_RESULT_SIZE);
  		IOFreeData(out, A6PLTE_SURFACE_RESULT_SIZE);
  	}
@@ -732,7 +945,33 @@
  	if (ret != kIOReturnSuccess && !existing) {
  		/* The caller never learns the id: undo this create/lookup. */
  		trapRelease((void *)(uintptr_t)s->id, NULL, NULL, NULL, NULL, NULL);
-@@ -703,14 +718,7 @@
+@@ -655,16 +699,22 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 	IOReturn ret;
+ 
+ 	if (args->structureInputDescriptor != NULL) {
+-		len = (uint32_t)args->structureInputDescriptor->getLength();
+-		if (len == 0 || len > A6PLTE_SURFACE_MAX_PROPS) {
++		IOByteCount bytes = args->structureInputDescriptor->getLength();
++		if (bytes == 0 || bytes > A6PLTE_SURFACE_MAX_PROPS) {
+ 			return kIOReturnBadArgument;
+ 		}
++		len = (uint32_t)bytes;
+ 		copy = (char *)IOMallocData(len);
+ 		if (copy == NULL) {
+ 			return kIOReturnNoMemory;
+ 		}
+-		args->structureInputDescriptor->readBytes(0, copy, len);
++		if (args->structureInputDescriptor->readBytes(0, copy, len) != len) {
++			IOFreeData(copy, len);
++			return kIOReturnVMError;
++		}
+ 		buf = copy;
++	} else if (len > A6PLTE_SURFACE_MAX_PROPS) {
++		return kIOReturnBadArgument;
+ 	}
+ 	OSObject *obj = (buf != NULL && len > 0) ? OSUnserializeXML(buf, len) : NULL;
+ 	if (copy != NULL) {
+@@ -703,14 +753,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
  			}
  		}
  	}
@@ -748,9 +987,23 @@
  	props->release();
  	if (ret != kIOReturnSuccess) {
  		s->release();
---- a/iokit/Kernel/arm/A6Surface.h
-+++ b/iokit/Kernel/arm/A6Surface.h
-@@ -20,25 +20,25 @@
+diff --git i/iokit/Kernel/arm/A6Surface.h w/iokit/Kernel/arm/A6Surface.h
+index 2fefe70..3945574 100644
+--- i/iokit/Kernel/arm/A6Surface.h
++++ w/iokit/Kernel/arm/A6Surface.h
+@@ -1,9 +1,8 @@
+ /*
+  * Built-in IOSurface for A6PLTE (see A6Surface.cpp).
+  *
+- * Shared with A6Framebuffer.cpp: the framebuffer looks surfaces up by
+- * id when a swap names them and publishes the panel memory itself as the
+- * default framebuffer surface.
++ * AppleCLCD holds each submitted surface until its swap is presented or
++ * replaced. Its default surface is a BGRA shadow in shared memory.
+  */
+ #ifndef _A6PLTE_SURFACE_H
+ #define _A6PLTE_SURFACE_H
+@@ -20,25 +19,25 @@
  
  struct a6_surface_plane {
  	uint32_t width, height, bytesPerRow, offset, size;
@@ -788,3 +1041,19 @@
  
  	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
  	void free() APPLE_KEXT_OVERRIDE;
+@@ -51,12 +50,12 @@ public:
+ A6Surface *a6_surface_copy(uint32_t id);
+ 
+ /*
+- * Publish physical memory (the panel framebuffer) as a surface. Returns a
+- * retained surface that stays in the id table until released by the caller
+- * and every user.
++ * Publish physical memory or an allocated RAM shadow when phys is zero.
++ * The caller balances a successful call with a6_surface_unpublish().
+  */
+ A6Surface *a6_surface_create_physical(uint64_t phys, uint32_t width,
+     uint32_t height, uint32_t bytesPerRow, uint32_t pixelFormat);
++void a6_surface_unpublish(A6Surface *surface);
+ 
+ /* Send right for the surface in task (IOSurfaceLookupFromMachPort). */
+ mach_port_name_t a6_surface_port_in_task(A6Surface *surface, task_t task);

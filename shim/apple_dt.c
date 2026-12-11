@@ -12,17 +12,31 @@ static void prop(struct adt *a,const char *name,const void *v,unsigned n) {
     uint32_t z=0; emit(a,&z,(4-n%4)%4);
 }
 static void str(struct adt *a,const char *k,const char *v) { prop(a,k,v,length(v)+1); }
+/* Apple string-list property: every entry NUL terminated. */
+static void strs(struct adt *a,const char *k,const char *const *v) {
+    uint8_t all[128]; unsigned n=0;
+    for(unsigned i=0;v[i];++i) {
+        unsigned len=length(v[i]);
+        if(len+1>sizeof(all)-n) { a->failed=1; return; }
+        copy(all+n,v[i],len); all[n+len++]=0; n+=len;
+    }
+    prop(a, k, all, n);
+}
 static void node(struct adt *a,unsigned props,unsigned kids,const char *name) { word(a,props+1); word(a,kids); str(a,"name",name); }
 unsigned a6_make_adt(void *buf,unsigned cap,uint64_t dest,uint64_t arena,uint64_t span,uint32_t freq,
-                         const uint8_t *seed,unsigned seed_size,uint64_t ramdisk,uint64_t ramdisk_bytes) {
+                         uint32_t width,uint32_t height,const uint8_t *seed,unsigned seed_size,
+                         uint64_t ramdisk,uint64_t ramdisk_bytes) {
     struct adt a={buf,0,cap,0}; uint32_t one=1,zero32=0; uint64_t r[3]={0,0x01000000,0x10000000};
-    node(&a,8,4,"device-tree"); str(&a,"compatible","samsung,a6plte"); str(&a,"model","Samsung Galaxy A6+");
-    str(&a,"product-name","Samsung Galaxy A6+");str(&a,"target-type","Samsung Galaxy A6+");
-    str(&a,"model-number","SM-A605FN");str(&a,"manufacturer","Samsung");
-    uint32_t width=1080,height=2220;
+    static const char *const compatible[]={"samsung,a6plte","AppleARM",0};
+    node(&a,5,5,"device-tree"); strs(&a,"compatible",compatible);
+    str(&a,"model","SM-A605FN");str(&a,"target-type","a6plte");
+    static const char *const button_names[]={"volup","voldown","hold",0};
+
     prop(&a,"display-width",&width,4);prop(&a,"display-height",&height,4);
-    node(&a,6,1,"chosen"); prop(&a,"debug-enabled",&one,4); prop(&a,"dram-base",&dest,8); prop(&a,"dram-size",&arena,8); str(&a,"firmware-version","lk2nd-a6plte-xnu-experimental");
+    node(&a,8,1,"chosen"); prop(&a,"debug-enabled",&one,4); prop(&a,"dram-base",&dest,8); prop(&a,"dram-size",&arena,8); str(&a,"firmware-version","lk2nd-a6plte-xnu-experimental");
     prop(&a,"random-seed",seed,seed_size);
+    uint32_t scale=1,rotation=0;
+    prop(&a,"display-scale",&scale,4);prop(&a,"display-rotation",&rotation,4);
     /* Cortex-A53 has no Apple CTRR: report that fact to native XNU startup. */
     prop(&a,"kernel-ctrr-to-be-enabled",&zero32,4);
     node(&a,1+(ramdisk_bytes!=0),0,"memory-map"); uint64_t kr[2]={dest,span}; prop(&a,"Kernel",kr,sizeof(kr));
@@ -41,5 +55,6 @@ unsigned a6_make_adt(void *buf,unsigned cap,uint64_t dest,uint64_t arena,uint64_
     prop(&a,"canvas-width",&width,4);prop(&a,"canvas-height",&height,4);
     /* pmap_compute_max_asids() requires this node; absent properties select XNU defaults. */
     node(&a,0,0,"defaults");
+    node(&a,1,0,"buttons"); strs(&a,"button-names",button_names);
     return a.failed?0:a.used;
 }

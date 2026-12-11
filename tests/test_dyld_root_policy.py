@@ -43,7 +43,7 @@ struct vnode_attr { unsigned va_uid,va_flags,supported; };
 #define VATTR_WANTED(a,n) ((void)(a))
 #define VATTR_IS_SUPPORTED(a,n) ((a)->supported)
 static int selected=1,attr_error,attr_supported=1,csr_unrestricted,references;
-static struct vnode root={.mount=(void *)1},cache_dir={.mount=(void *)1},other_dir={.mount=(void *)1};
+static struct vnode root={.mount=(void *)1},cache_dir={.mount=(void *)1},mac_dir={.mount=(void *)1},other_dir={.mount=(void *)1};
 static vnode_t rootvnode=&root;
 static int a6_userdata_root_selected(void) { return selected; }
 static int vnode_isreg(vnode_t vp) { return vp->regular; }
@@ -58,9 +58,12 @@ static int vnode_lookup(const char *path,int flags,vnode_t *vp,int context) {
     if (!strcmp(path,"/System/Library/Caches/com.apple.dyld")) {
         *vp=&cache_dir;++references;return 0;
     }
+    if (!strcmp(path,"/System/Library/dyld") || !strcmp(path,"/System/Library/dyld/")) {
+        *vp=&mac_dir;++references;return 0;
+    }
     return ENOENT;
 }
-static void vnode_put(vnode_t vp) { assert(vp==&cache_dir && references>0);--references; }
+static void vnode_put(vnode_t vp) { assert((vp==&cache_dir || vp==&mac_dir) && references>0);--references; }
 static int csr_check(int mask) { assert(mask==CSR_ALLOW_UNRESTRICTED_FS);return csr_unrestricted?0:EPERM; }
 ''' + paths + function(diag,'a6_dyld_root_cache','int') + r'''
 static int native_policy(vnode_t vp,vnode_t rdir_vp) {
@@ -89,7 +92,10 @@ int main(void) {
         snprintf(name,sizeof(name),"dyld_shared_cache_arm64.%u.dyldlinkedit",i);
         file.v_name=name;assert(native_policy(&file,&root)==0);
     }
-    file.v_name="dyld_shared_cache_arm64.42.dyldlinkedit";
+    file.parent=&mac_dir;
+    file.v_name="dyld_shared_cache_arm64e";assert(native_policy(&file,&root)==0);
+    file.v_name="dyld_shared_cache_arm64e.01";assert(native_policy(&file,&root)==0);
+    file.parent=&cache_dir;file.v_name="dyld_shared_cache_arm64.42.dyldlinkedit";
     file.uid=501;assert(!a6_dyld_root_cache(&file,&root) && native_policy(&file,&root)==EPERM);file.uid=0;
     file.mount=(void *)2;assert(!a6_dyld_root_cache(&file,&root) && native_policy(&file,&root)==EPERM);file.mount=(void *)1;
     file.parent=&other_dir;assert(!a6_dyld_root_cache(&file,&root) && native_policy(&file,&root)==EPERM);file.parent=&cache_dir;

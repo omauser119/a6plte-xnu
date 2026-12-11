@@ -39,11 +39,13 @@ using UInt32=uint32_t;using io_user_reference_t=uint64_t;using mach_vm_address_t
 using OSAsyncReference64=uint64_t[8];
 #define MACH_PORT_NULL 0
 #define kIOUserNotifyOptionCanDrop 1
-enum {kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnNoSpace=2,kIOReturnVMError=3,kIOReturnNotOpen=4,kIOReturnNotReady=5,kIOReturnNotFound=6};
+enum {kIOReturnSuccess=0,kIOReturnBadArgument=1,kIOReturnNoSpace=2,kIOReturnVMError=3,kIOReturnNotOpen=4,kIOReturnNotReady=5,kIOReturnNotFound=6,kIOReturnNoResources=7};
 enum {kA6SurfaceCreate=0,kA6SurfaceLookup=4,kA6SurfaceLimits=13,kA6SurfaceLookupFromPort=34,kA6SurfaceCreatePort=35};
 enum {kA6FBGetLayerDefaultSurface=3,kA6FBSwapBegin=4,kA6FBSwapEnd=5,kA6FBSwapWait=6,kA6FBGetID=7,kA6FBGetDisplaySize=8,kA6FBIsMainDisplay=18,kA6FBGetDotPitch=28,kA6FBNotifications=72,kA6FBGetCurrentAbsoluteTime=77,kA6FBGetBlock=79};
 #define A6PLTE_FB_SWAP_REC_SIZE 0x46c
+#define A6PLTE_FB_SWAP_REC_VENTURA 0x468
 #define A6PLTE_FB_DOT_PITCH 411
+#define MIN(a,b) ((a)<(b)?(a):(b))
 #define A6PLTE_FB_NOTIFY_TYPES 8
 #define A6PLTE_FB_TIMING_ID 1
 #define A6PLTE_FB_COLOR_ID 1
@@ -99,7 +101,25 @@ struct A6Surface:OSObject {
 static A6Surface surfaces[4];
 static A6Surface *a6_surface_copy(uint32_t id){if(id<1 || id>4)return nullptr;auto s=&surfaces[id-1];s->retain();return s;}
 static bool a6_surface_get(A6Surface *){return true;}
-struct IOUserClient {
+struct OSString:OSObject {
+ const char *name;
+ explicit OSString(const char *s):name(s){}
+ bool isEqualTo(const char *s) const{return !strcmp(name,s);}
+};
+struct IOService {
+ virtual ~IOService()=default;
+ bool start(IOService *){return true;}
+ bool compareName(OSString *name,OSString **matched) const {
+  if(!name || !name->isEqualTo("IOCoreSurfaceRoot")) return false;
+  if(matched){name->retain();*matched=name;}return true;
+ }
+};
+struct IOSurfaceRoot:IOService {
+ bool compareName(OSString *name,OSString **matched) const;
+};
+static const char *procName="WindowServer";
+static void proc_selfname(char *buf,unsigned n){snprintf(buf,n,"%s",procName);}
+struct IOUserClient:IOService {
  static inline std::vector<mach_port_t> released;
  static inline uint64_t sent[8]={};static inline uint64_t payload[6]={};static inline unsigned sends=0;
  bool terminated=false;void terminate(){terminated=true;}
@@ -119,7 +139,7 @@ public:
  IOReturn returnSurface(A6Surface *,IOExternalMethodArguments *){return kIOReturnBadArgument;}
  IOReturn externalMethod(uint32_t,IOExternalMethodArguments *,IOExternalMethodDispatch *,OSObject *,void *);
 };
-class AppleCLCD {
+class AppleCLCD:public IOService {
 public:
  OSDictionary properties;
  bool setProperty(const char *k,OSObject *p){return properties.setObject(k,p);}
@@ -127,6 +147,7 @@ public:
  bool publishModes();
  IOLock lock,*fLock=&lock;A6Surface *fSurface=&surfaces[0];
  uint8_t fRecord[A6PLTE_FB_SWAP_REC_SIZE]={};uint32_t fWidth=1080,fHeight=2220,fSwapID=0;
+ bool fGUIClient=false;unsigned added=0;void addClient(void *){++added;}
  unsigned swaps=0;
  unsigned removed=0;void removeClient(void *){++removed;}
  void swap(const uint8_t *p){++swaps;memcpy(fRecord,p,sizeof(fRecord));}
@@ -137,14 +158,15 @@ public:
  mach_port_t fPorts[A6PLTE_FB_NOTIFY_TYPES]={};uint32_t fPortMask=0;
  uint64_t fFunc[A6PLTE_FB_NOTIFY_TYPES]={},fRefcon[A6PLTE_FB_NOTIFY_TYPES]={};
  IOReturn externalMethod(uint32_t,IOExternalMethodArguments *,IOExternalMethodDispatch *,OSObject *,void *);
+ bool start(IOService *);
  IOReturn clientClose();IOReturn registerNotificationPort(mach_port_t,UInt32,io_user_reference_t);
  void notify(uint32_t,const uint64_t *,uint32_t);
 };
 '''
 fixture+='\n#include "A6FramebufferDiagnostics.h"\n'+fb[fb.index('static uint64_t a6_fb_counters'): fb.index('enum {\n\tkA6FBGetLayerDefaultSurface')]
-for signature in ('static void\nput32(', 'static IOReturn\na6_struct_out(', 'IOReturn\nIOSurfaceRootUserClient::externalMethod('):
+for signature in ('static void\nput32(', 'static IOReturn\na6_struct_out(', 'bool\nIOSurfaceRoot::compareName(', 'IOReturn\nIOSurfaceRootUserClient::externalMethod('):
     fixture+=body(surface,signature)
-for signature in ('static bool\na6_fb_number(', 'bool\nAppleCLCD::publishModes(',
+for signature in ('static bool\na6_fb_number(', 'bool\nAppleCLCD::publishModes(', 'bool\nIOMobileFramebufferUserClient::start(',
                   'IOReturn\nIOMobileFramebufferUserClient::externalMethod(',
                   'IOReturn\nIOMobileFramebufferUserClient::registerNotificationPort(',
                   'IOReturn\nIOMobileFramebufferUserClient::clientClose(',
@@ -154,7 +176,14 @@ fixture+=r'''
 static void zeros(const uint8_t *p,unsigned n){for(unsigned i=0;i<n;++i)assert(!p[i]);}
 static void guarded(const uint8_t *p,unsigned n){for(unsigned i=0;i<n;++i)assert(p[i]==0xa5);}
 int main(){
- IOSurfaceRootUserClient surf;AppleCLCD display;IOMobileFramebufferUserClient client;client.fFB=&display;
+ IOSurfaceRootUserClient surf;AppleCLCD display;IOMobileFramebufferUserClient client;
+ IOSurfaceRoot service;OSString mac("IOSurfaceRoot"),legacy("IOCoreSurfaceRoot"),other("Other");
+ OSString *matched=nullptr;
+ assert(service.compareName(&mac,&matched) && matched==&mac && mac.refs==2);mac.release();
+ assert(service.compareName(&legacy,&matched) && matched==&legacy && legacy.refs==2);legacy.release();
+ assert(!service.compareName(&other,nullptr));
+ procName="launchd";assert(client.start(&display) && !display.fGUIClient);
+ procName="WindowServer";assert(client.start(&display) && display.fGUIClient && display.added==2);
  for(unsigned sel=0;sel<100;++sel){
   if(sel==0 || sel==4 || sel==13 || sel==34 || sel==35)continue;
   uint64_t out[4]={1,2,3,0xfeed};uint8_t bytes[48];memset(bytes,0xa5,sizeof(bytes));
@@ -174,6 +203,8 @@ int main(){
  Descriptor desc(32);IOExternalMethodArguments a;a.structureOutputDescriptor=&desc;a.structureOutputDescriptorSize=32;
  assert(!surf.externalMethod(13,&a,nullptr,nullptr,nullptr) && a.structureOutputDescriptorSize==24);
  assert(desc.data[0]==63 && desc.data[4]==63 && desc.data[22]==1);guarded(desc.data.data()+24,8);
+ desc.shortWrite=true;a.structureOutputDescriptorSize=32;
+ assert(surf.externalMethod(13,&a,nullptr,nullptr,nullptr)==kIOReturnVMError && a.structureOutputDescriptorSize==32);
  uint64_t out[3]={},input[4]={2,0,0,0};a={};a.scalarInput=input;a.scalarInputCount=1;a.scalarOutput=out;a.scalarOutputCount=3;
  assert(!client.externalMethod(3,&a,nullptr,nullptr,nullptr) && out[0]==42 && !out[1] && a.scalarOutputCount==3);
  a6_fb_snapshot status={};a6_framebuffer_snapshot(&status);
@@ -184,8 +215,12 @@ int main(){
  assert(!client.externalMethod(5,&a,nullptr,nullptr,nullptr) && display.swaps==1 && display.fRecord[0x50]==99);
  for(unsigned i=0;i<2;++i){IOExternalMethodArguments b;b.scalarOutput=out;b.scalarOutputCount=1;assert(!client.externalMethod(4,&b,nullptr,nullptr,nullptr) && out[0]==i+1);}
  assert(!client.externalMethod(5,&a,nullptr,nullptr,nullptr) && display.swaps==2);
- a.structureInputSize=sizeof(record)-1;
- assert(client.externalMethod(5,&a,nullptr,nullptr,nullptr)==kIOReturnBadArgument && display.swaps==2);
+ uint8_t ventura[A6PLTE_FB_SWAP_REC_VENTURA]={};ventura[0x50]=33;
+ a.structureInput=ventura;a.structureInputSize=sizeof(ventura);
+ assert(!client.externalMethod(5,&a,nullptr,nullptr,nullptr) && display.swaps==3 && display.fRecord[0x50]==33);
+ zeros(display.fRecord+sizeof(ventura),sizeof(record)-sizeof(ventura));
+ a.structureInputSize=sizeof(ventura)-1;
+ assert(client.externalMethod(5,&a,nullptr,nullptr,nullptr)==kIOReturnBadArgument && display.swaps==3);
  a6_framebuffer_snapshot(&status);assert(status.value[A6_FB_SWAP_REJECT]==1);
  a={};a.scalarInput=input;a.scalarInputCount=3;input[0]=0x1234;input[1]=0x5678;input[2]=5;
  assert(!client.externalMethod(72,&a,nullptr,nullptr,nullptr) && client.fFunc[5]==0x1234 && client.fRefcon[5]==0x5678);

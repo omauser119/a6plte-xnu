@@ -26,22 +26,25 @@ struct OSObject {};
 struct IOLock {bool held=false;};
 static void IOLockLock(IOLock *p){assert(!p->held);p->held=true;}
 static void IOLockUnlock(IOLock *p){assert(p->held);p->held=false;}
-static bool stopped=false,failAllocation=false;static unsigned handed=0;
+static bool stopped=false;static unsigned handed=0;
 static int a6_xnu_graphics_stopped(){return stopped;}
 static void a6_xnu_graphics_presented(){assert(!stopped);++handed;}
 static uint64_t mach_absolute_time(){return 0x123456789abcdef0ULL;}
-static void *IOMallocData(unsigned n){return failAllocation?nullptr:malloc(n);}
-static void IOFreeData(void *p,unsigned){free(p);}
 struct Memory {uint64_t getLength(){return 24;}};
 struct A6Surface {
  uint8_t storage[40];Memory backing,*memory=&backing;unsigned refs=1;
- uint32_t width=2,height=2,bytesPerRow=12,allocSize=24,offset=0,bytesPerElement=4,elementWidth=1,elementHeight=1;
+ uint32_t width=2,height=2,bytesPerRow=12,allocSize=24,offset=0,bytesPerElement=4,elementWidth=1,elementHeight=1,pixelFormat=A6_BGRA;
  A6Surface(){memset(storage,0xa5,sizeof(storage));memset(storage+8,0,24);}
  uintptr_t kernelAddress(){return (uintptr_t)(storage+8);}
  void retain(){++refs;}void release(){assert(refs>1);--refs;}
 };
-static A6Surface front,layer;
-static A6Surface *a6_surface_copy(uint32_t id){A6Surface *p=id==1?&front:id==2?&layer:nullptr;if(p)p->retain();return p;}
+static A6Surface front,layer,replacement;
+static A6Surface *slot=&layer;
+static A6Surface *a6_surface_copy(uint32_t id){A6Surface *p=id==1?&front:id==2?slot:nullptr;if(p)p->retain();return p;}
+'''
+fixture+=source[source.index('struct A6FramebufferFrame {'):source.index('class AppleCLCD :')]
+fixture+=r'''
+
 struct IOMobileFramebufferUserClient {
  unsigned calls=0;uint64_t values[6]={};
  void notify(unsigned type,const uint64_t *v,unsigned n){assert(type==5 && n==6);++calls;memcpy(values,v,sizeof(values));}
@@ -54,8 +57,8 @@ public:
  A6Surface *fSurface=&front;uintptr_t fPixels=front.kernelAddress();
  uint32_t fWidth=2,fHeight=2,fRowBytes=12,fFlushTicks=6;
  uint64_t fVsyncCount=0;bool fDirty=false,fGUIClient=false,fConsolePaused=false;
- uint8_t fPending[A6PLTE_FB_SWAP_REC_SIZE]={};a6_scanout fPanel={};
- void swap(const uint8_t *);void present(const uint8_t *);void scanout();
+ A6FramebufferFrame fPending={};a6_scanout fPanel={};
+ void swap(const uint8_t *);void present(const A6FramebufferFrame &);void scanout();
  static void vsyncFired(OSObject *,IOTimerEventSource *);
 };
 '''
@@ -85,19 +88,29 @@ int main(){
  // Exercise copied upstream swap/present with a bounded real layer buffer.
  uint8_t rec[0x46c]={};put(rec,0x104,1);put(rec,0x54,2);put(rec,0xc4+8,2);put(rec,0xc4+12,2);
  layer.storage[8]=0x99;layer.storage[9]=0x88;layer.storage[10]=0x77;
- fb.swap(rec);assert(fb.fDirty && panel[8]==0x11);
- failAllocation=true;
- for(unsigned i=0;i<6;++i)AppleCLCD::vsyncFired(&fb,&timer);
- assert(fb.fDirty && panel[8]==0x11); // queue survives failed timer-record allocation
- failAllocation=false;
+ fb.swap(rec);assert(fb.fDirty && panel[8]==0x11 && layer.refs==2);
+ slot=&replacement; // The client released the table's id before the timer fired.
  for(unsigned i=0;i<6;++i)AppleCLCD::vsyncFired(&fb,&timer);
  assert(!fb.fDirty && panel[8]==0x77 && panel[9]==0x88 && panel[10]==0x99 && layer.refs==1);
  a6_framebuffer_snapshot(&status);
  assert(status.value[A6_FB_SWAP]==1 && status.value[A6_FB_LAYER_COPY]==1 && status.value[A6_FB_PRESENTED]==handed);
- // Empty IDs, unknown IDs and clipped rectangles cannot read or write beyond storage.
- put(rec,0x54,999);fb.present(rec);put(rec,0x54,0);fb.present(rec);
- put(rec,0x54,2);put(rec,0xc4,INT32_MAX);fb.present(rec);
- put(rec,0xc4,0);put(rec,0x64,INT32_MAX);fb.present(rec);
+ // The latest swap replaces the pending references. Clipped frames remain bounded.
+ fb.swap(rec);assert(replacement.refs==2);
+ put(rec,0x54,999);fb.swap(rec);assert(replacement.refs==1);
+ put(rec,0x54,2);put(rec,0xc4,INT32_MAX);fb.swap(rec);
+ for(unsigned i=0;i<6;++i)AppleCLCD::vsyncFired(&fb,&timer);
+ assert(replacement.refs==1 && panel[8]==0x77);
+ put(rec,0xc4,0);put(rec,0x64,INT32_MAX);fb.swap(rec);
+ for(unsigned i=0;i<6;++i)AppleCLCD::vsyncFired(&fb,&timer);
+ assert(replacement.refs==1 && panel[8]==0x77);
+ // An ARGB pixel can be scaled into the BGRA shadow and reach the RGB888 panel.
+ replacement.pixelFormat=A6_ARGB;
+ replacement.storage[8]=255;replacement.storage[9]=0x12;replacement.storage[10]=0x34;replacement.storage[11]=0x56;
+ put(rec,0x64,0);put(rec,0x64+8,1);put(rec,0x64+12,1);fb.swap(rec);
+ for(unsigned i=0;i<6;++i)AppleCLCD::vsyncFired(&fb,&timer);
+ for(unsigned row=0;row<2;++row)for(unsigned x=0;x<2;++x){
+  auto p=panel+8+row*9+x*3;assert(p[0]==0x12 && p[1]==0x34 && p[2]==0x56);
+ }
  for(unsigned row=0;row<2;++row)unchanged(panel+8+row*9+6,3);
  unchanged(panel,8);unchanged(panel+26,8);unchanged(front.storage,8);unchanged(front.storage+32,8);
  unchanged(layer.storage,8);unchanged(layer.storage+32,8);
@@ -110,10 +123,10 @@ int main(){
  assert(client.calls==1 && !memcmp(client.values,expected,sizeof(expected)));
  a6_framebuffer_snapshot(&status);a6_fb_snapshot beforeStats=status;
  stopped=true;unsigned before=timer.scheduled;front.storage[8]=255;
- fb.scanout();fb.present(rec);AppleCLCD::vsyncFired(&fb,&timer);
+ fb.scanout();fb.present({});AppleCLCD::vsyncFired(&fb,&timer);
  assert(timer.scheduled==before && !panel[10] && !fb.lock.held && layer.refs==1);
  a6_framebuffer_snapshot(&status);assert(!memcmp(&status,&beforeStats,sizeof(status)));
- puts("PASS: copied 0046 layer copy + 0056 queue, real vsync payload, A6 RGB888 conversion, direct default refresh, console handoff, allocation failure, clipping/guards and panic stop");
+ puts("PASS: copied 0046 layer copy + 0056 queue, real vsync payload, A6 RGB888 conversion, direct default refresh, console handoff, retained layers, scaling, clipping/guards and panic stop");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='copied-fb-',dir=root/'artifacts') as directory:

@@ -19,10 +19,10 @@ a successful fastboot transfer does not establish either.
 | `IOWatchDogTimer` (`A6PLTEWatchdog`) | Native IOKit diagnostic timer; records requests and expiry count, prints an expiry message | No hardware watchdog, reset register, panic or reboot on expiry |
 | `AppleKeyStore` | Stub state queries 17/35 return bounded DER; selector 7 reports unlocked state, 14 returns system handle, 101 consumes an assertion | No SEP, hardware keys, keybag encryption or cryptographic operations |
 | `AppleSmartBattery` | Explicit IOPMPowerSource stub reporting 100%, installed, not charging | No fuel-gauge measurement; marked `A6Stub` and `A6ActualChargeMeasured=false` |
-| `IOCoreSurfaceRoot` / `IOSurfaceRootUserClient` | Copied 0046 creation/limits, ID and Mach-port lookup, shared pixel/state mappings, cached-client result and lock/seed traps | Original 256 MiB per allocation, 1536 MiB pool and 4096 ID slots; optional methods acknowledge with zero inline results, without GPU/event objects |
-| `AppleCLCD` / `IOMobileFramebufferUserClient` | Copied type-zero client, geometry, default BGRA surface, software layer row copies and vsync notifications | Latest-record queue, default 10 Hz present / 60 Hz notifications; no GPU, scaling, alpha composition, mode switching or hardware VBL interrupt |
+| `IOSurfaceRoot` / `IOCoreSurfaceRoot` | Creation, limits, ID and Mach-port lookup, shared pixel and state mappings, cached-client results and lock/seed traps | 256 MiB per allocation, 1536 MiB pool and 4096 ID slots. Optional GPU and event operations use the inherited compatibility replies. |
+| `AppleCLCD` / `IOMobileFramebufferUserClient` | Default BGRA surface, software layer copies and scaling, and vsync notifications | Latest-frame queue, 10 Hz presentation by default and 60 Hz software vsync. The board provides one fixed mode and 8-bit RGB scanout. |
 
-The board publishes one 1080x2220 timing and 8-bit RGB color mode in
+The board publishes the inherited panel's dimensions and one 8-bit RGB color mode in
 `TimingElements`/`ColorElements` before registering the framebuffer. The
 current-mode query (selector 79, block 0x40) returns those same color/timing IDs;
 selector 77 returns the real `mach_absolute_time`. Mode rate is nominal 60 Hz,
@@ -48,12 +48,18 @@ The adaptation uses the timer/latest-record queue from
 retains the original selector bodies and row-copy path, and adds board scanout
 and allocation/integer/lifetime guards. These files are excluded from the
 aggregate base patch so the copied implementation cannot be applied twice.
-The board publishes a real `disp0` device-tree nub, `display-subsystem` type,
-and 1080x2220 canvas. `AppleCLCD` matches that nub. It never exposes the RGB888
-panel memory as a falsely advertised 32-bit surface: clients share a real BGRA
-software default surface, and the presenter converts it to the inherited panel's
-actual pixel format. The timer retains the latest raw swap record, not its
-surface objects; IDs are resolved when that record is presented, as in 0056.
+The boot bridge publishes the framebuffer dimensions on `disp0` and
+`AppleCLCD` reports those same dimensions in its timing and size queries.
+Clients share a BGRA surface in RAM. The presenter holds the submitted surface
+objects through the timer tick and converts the resulting frame to the inherited
+RGB888 or XRGB8888 panel. Scale-free BGRA layer copies use whole rows.
+
+Ventura 13.6 looks up `IOSurfaceRoot` and submits 1,128-byte swap records.
+The built-in service matches both IOSurface names and accepts the Ventura
+record alongside the 1,132-byte iOS record. Their surface IDs, rectangles and
+layer mask have the same offsets. `WindowServer` can take over scanout through
+the same client used by BackBoard. These calls and the framebuffer output are
+covered by host tests. A full Ventura WindowServer run on the A6+ is pending.
 As in 0046, parentID is returned as metadata and each new
 surface owns independent storage; it is not rejected for naming an absent
 parent or forced to alias another allocation.
@@ -67,7 +73,7 @@ layers are skipped while usable layers proceed. SwapWait acknowledges
 asynchronous presentation as in 0046/0056, rather than imposing a hardware fence
 and timeout on the software latest-frame queue. No selector logging was added.
 
-After a non-black full-canvas frame from backboardd/SpringBoard has actually
+After a non-black full-canvas frame from WindowServer, backboardd or SpringBoard has actually
 been presented, ordinary console stores stop touching the screen. Logging
 continues into memory. Panic or an early EL1 exception restores the console and
 stops further graphics presentation. No path redirects the console to UART.
@@ -75,7 +81,7 @@ The display keeps lk2nd's MDP/DSI configuration. Touch remains unconfirmed.
 
 The default IOSurface also has to act as scanout memory when a client draws
 directly without submitting `SwapEnd`. The A6 BGRA shadow is now refreshed at
-the presentation rate after an eligible backboardd/SpringBoard client obtains
+the presentation rate after an eligible compositor opens
 it. Untouched/black initial storage preserves the boot console. The first real
 colored full frame takes over and subsequent black frames remain valid. Direct
 shadow refresh continues after layer swaps, matching physical scanout memory.

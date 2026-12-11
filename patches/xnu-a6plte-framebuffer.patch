@@ -581,10 +581,10 @@ index 0000000..1722103
 +#endif
 diff --git c/bsd/dev/a6plte/dyld_diag.c w/bsd/dev/a6plte/dyld_diag.c
 new file mode 100644
-index 0000000..3853d9d
+index 0000000..7e1341e
 --- /dev/null
 +++ w/bsd/dev/a6plte/dyld_diag.c
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,175 @@
 +/* SPDX-License-Identifier: BSD-2-Clause */
 +/* Read-only diagnostics for user-provided split dyld caches. No file changes. */
 +#if A6PLTE
@@ -640,8 +640,10 @@ index 0000000..3853d9d
 +        return 0;
 +    const char *name=vp->v_name;
 +    const size_t prefix=sizeof("dyld_shared_cache_arm64")-1;
-+    if (strncmp(name,"dyld_shared_cache_arm64",prefix) ||
-+        (name[prefix] && name[prefix]!='.')) return 0;
++    if (strncmp(name,"dyld_shared_cache_arm64",prefix)) return 0;
++    const char *suffix=name+prefix;
++    if (*suffix=='e') ++suffix;
++    if (*suffix && *suffix!='.') return 0;
 +    struct vnode_attr a; VATTR_INIT(&a); VATTR_WANTED(&a,va_uid);
 +    if (vnode_getattr(vp,&a,vfs_context_current()) ||
 +        !VATTR_IS_SUPPORTED(&a,va_uid) || a.va_uid!=0) return 0;
@@ -4013,10 +4015,10 @@ index 0000000..9a8bcfe
 +}
 diff --git c/iokit/Kernel/arm/A6HID.cpp w/iokit/Kernel/arm/A6HID.cpp
 new file mode 100644
-index 0000000..a4210b9
+index 0000000..e4ba5d6
 --- /dev/null
 +++ w/iokit/Kernel/arm/A6HID.cpp
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,324 @@
 +/* SPDX-License-Identifier: BSD-2-Clause */
 +/* Original board HID transport. Physical events only; no Sweet HID sources.
 + * Implements the public event-service queue ABI, not the complete IOHIDFamily. */
@@ -4249,6 +4251,7 @@ index 0000000..a4210b9
 +    void free() APPLE_KEXT_OVERRIDE;
 +};
 +OSDefineMetaClassAndStructors(A6InputController,IOService);
++static constexpr bool enableTouchscreen = false;
 +static const unsigned regionSizes[5]={0x100000,0x50000,0x1000,0x1000,0x800000};
 +uint32_t A6InputController::read(void *context,unsigned region,unsigned reg) {
 +    auto self=(A6InputController *)context;
@@ -4271,29 +4274,36 @@ index 0000000..a4210b9
 +    if(!IOService::start(provider))return false;
 +    static const uintptr_t addresses[5]={0x01000000,0x01800000,0x078b6000,0x0200f000,0x02c00000};
 +    for(unsigned i=0;i<5;++i) {
++        if(!enableTouchscreen && (i==A6_INPUT_GCC || i==A6_INPUT_QUP))continue;
 +        auto memory=IODeviceMemory::withRange(addresses[i],regionSizes[i]);if(!memory)return false;
 +        mappings[i]=memory->map();memory->release();
 +        if(!mappings[i] || !(bases[i]=mappings[i]->getVirtualAddress()))return false;
 +    }
 +    struct a6_input_bus bus={this,read,write,us,delay};
-+    int result=a6_input_init(&input,&bus);
-+    IOLog("A6PLTE input: S6SY761 %s, raw %ux%u, PON %s; command %x reg %x value %x\n",
-+        result?"probe failed":"ready",input.max_x,input.max_y,input.pon_ready?"mapped":"unavailable",input.command,input.error_register,input.error_value);
-+    digitizer=new A6Digitizer;buttons=new A6Buttons;
-+    if(!digitizer || !buttons || !digitizer->init() || !buttons->init())return false;
-+    digitizer->touch=true;
-+    if(!digitizer->attach(this) || !digitizer->start(this) || !buttons->attach(this) || !buttons->start(this))return false;
-+    digitizer->setProperty("A6TouchHardwareReady",input.touch_ready!=0);
-+    digitizer->setProperty("A6SensorMaxX",input.max_x,32);digitizer->setProperty("A6SensorMaxY",input.max_y,32);
++    int result=a6_input_init(&input,&bus,enableTouchscreen);
++    buttons=new A6Buttons;
++    if(!buttons || !buttons->init() || !buttons->attach(this) || !buttons->start(this))return false;
++    if(enableTouchscreen) {
++        IOLog("A6PLTE input: S6SY761 %s, raw %ux%u, PON %s; command %x reg %x value %x\n",
++            result?"probe failed":"ready",input.max_x,input.max_y,input.pon_ready?"mapped":"unavailable",input.command,input.error_register,input.error_value);
++        digitizer=new A6Digitizer;
++        if(!digitizer || !digitizer->init())return false;
++        digitizer->touch=true;
++        if(!digitizer->attach(this) || !digitizer->start(this))return false;
++        digitizer->setProperty("A6TouchHardwareReady",input.touch_ready!=0);
++        digitizer->setProperty("A6SensorMaxX",input.max_x,32);digitizer->setProperty("A6SensorMaxY",input.max_y,32);
++    }
 +    buttons->setProperty("A6PONMapped",input.pon_ready!=0);
-+    update(15);digitizer->registerService();buttons->registerService();
++    update(digitizer?15:14);
++    if(digitizer)digitizer->registerService();
++    buttons->registerService();
 +    loop=IOWorkLoop::workLoop();timer=IOTimerEventSource::timerEventSource(this,poll);
 +    if(!loop || !timer || loop->addEventSource(timer)!=kIOReturnSuccess)return false;
 +    running=true;timer->setTimeoutMS(8);registerService();return true;
 +}
 +void A6InputController::update(unsigned changes) {
 +    uint8_t data[A6_HID_PACKET_MAX];uint64_t time=mach_absolute_time();
-+    if(changes&1) {
++    if((changes&1) && digitizer) {
 +        size_t n=a6_hid_touch_packet(data,sizeof(data),time,digitizer->getRegistryEntryID(),&input);
 +        if(n)digitizer->publish(0,data,(uint32_t)n);
 +        if(input.changed && touchLogs<24) {IOLog("A6PLTE touch: contacts changed %x\n",input.changed);++touchLogs;}
@@ -4308,7 +4318,8 @@ index 0000000..a4210b9
 +void A6InputController::poll(OSObject *owner,IOTimerEventSource *source) {
 +    auto self=OSDynamicCast(A6InputController,owner);if(!self || !self->running)return;
 +    unsigned changes=(unsigned)a6_input_poll(&self->input);if(changes)self->update(changes);
-+    self->digitizer->flushClients();self->buttons->flushClients();source->setTimeoutMS(8);
++    if(self->digitizer)self->digitizer->flushClients();
++    self->buttons->flushClients();source->setTimeoutMS(8);
 +}
 +void A6InputController::stop(IOService *provider) {
 +    running=false;if(timer)timer->cancelTimeout();
@@ -4410,10 +4421,10 @@ index 0000000..2bd96f3
 +#endif
 diff --git c/iokit/Kernel/arm/A6Input.c w/iokit/Kernel/arm/A6Input.c
 new file mode 100644
-index 0000000..2fffd64
+index 0000000..244f8dd
 --- /dev/null
 +++ w/iokit/Kernel/arm/A6Input.c
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,202 @@
 +/* SPDX-License-Identifier: BSD-2-Clause */
 +/* Original polled QUPv2/S6SY761 + TLMM/PM8953 PON driver. Register/protocol
 + * definitions verified against upstream hardware drivers; no firmware writes,
@@ -4536,7 +4547,7 @@ index 0000000..2fffd64
 +    if (status&14) { s->error_register=0x04000008|base;s->error_value=status;return -1; }
 +    *value=(uint8_t)rd(s,A6_INPUT_OBSERVER,base+0x18);return 0;
 +}
-+int a6_input_init(struct a6_input *s,const struct a6_input_bus *bus) {
++int a6_input_init(struct a6_input *s,const struct a6_input_bus *bus,bool touchscreen) {
 +    if (!s || !bus || !bus->read || !bus->write || !bus->us || !bus->delay) return -1;
 +    *s=(struct a6_input){.bus=*bus};
 +    pin(s,85,0,3,0); /* volume-up: active-low, pull-up */
@@ -4547,6 +4558,8 @@ index 0000000..2fffd64
 +            if (map && ((map>>8)&0xfff)==8) { s->pon_channel=n;s->pon_ready=1;break; }
 +        }
 +    }
++    probe_register=probe_value=probe_command=0;
++    if (!touchscreen) return 0;
 +    /* Turn on only the two clocks and pins belonging to BLSP1 QUP2. */
 +    wr(s,A6_INPUT_GCC,0x45004,rd(s,A6_INPUT_GCC,0x45004)|(1u<<10));
 +    if (wait_bits(s,A6_INPUT_GCC,0x1008,1u<<31,0,1000)) goto failed;
@@ -4575,7 +4588,7 @@ index 0000000..2fffd64
 +     * These are sensor units, independent of the 1080x2220 display pixels. */
 +    s->max_x=4095;s->max_y=4095;
 +    if (command(s,0x62,0,0,0,0) || command(s,0x10,0,0,0,0)) goto failed;
-+    s->touch_ready=1;probe_register=probe_value=probe_command=0;return 0;
++    s->touch_ready=1;return 0;
 +failed:
 +    probe_register=s->error_register;probe_value=s->error_value;probe_command=s->command;
 +    return -1;
@@ -4616,15 +4629,16 @@ index 0000000..2fffd64
 +}
 diff --git c/iokit/Kernel/arm/A6Input.h w/iokit/Kernel/arm/A6Input.h
 new file mode 100644
-index 0000000..7a4b2dd
+index 0000000..69ae72a
 --- /dev/null
 +++ w/iokit/Kernel/arm/A6Input.h
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,38 @@
 +/* SPDX-License-Identifier: BSD-2-Clause */
 +#ifndef A6_INPUT_H
 +#define A6_INPUT_H
 +#include <stdint.h>
 +#include <stddef.h>
++#include <stdbool.h>
 +#ifdef __cplusplus
 +extern "C" {
 +#endif
@@ -4647,7 +4661,7 @@ index 0000000..7a4b2dd
 +    uint8_t touch_ready,pon_ready,buttons,stable[3],candidate[3],samples[3];
 +    uint16_t changed;
 +};
-+int a6_input_init(struct a6_input *,const struct a6_input_bus *);
++int a6_input_init(struct a6_input *,const struct a6_input_bus *,bool touchscreen);
 +int a6_input_poll(struct a6_input *); /* 1 touch change; button changes in bits 1..3 */
 +int a6_input_decode(struct a6_input *,const uint8_t event[8]);
 +void a6_input_release(struct a6_input *);
@@ -4688,10 +4702,10 @@ index 0000000..95fa433
 +#endif
 diff --git c/iokit/Kernel/arm/A6PLTEPlatformExpert.cpp w/iokit/Kernel/arm/A6PLTEPlatformExpert.cpp
 new file mode 100644
-index 0000000..48163be
+index 0000000..6cd0dcc
 --- /dev/null
 +++ w/iokit/Kernel/arm/A6PLTEPlatformExpert.cpp
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,143 @@
 +/* SPDX-License-Identifier: BSD-2-Clause */
 +#if A6PLTE
 +
@@ -4722,23 +4736,10 @@ index 0000000..48163be
 +	void processTopLevel(IORegistryEntry *rootEntry) APPLE_KEXT_OVERRIDE;
 +	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
 +	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
-+	bool getModelName(char *,int) APPLE_KEXT_OVERRIDE;
-+	bool getMachineName(char *,int) APPLE_KEXT_OVERRIDE;
-+	bool getProductName(char *,int) APPLE_KEXT_OVERRIDE;
-+	bool getTargetName(char *,int) APPLE_KEXT_OVERRIDE;
 +};
 +
 +#define super IODTPlatformExpert
 +OSDefineMetaClassAndStructors(A6PLTEPlatformExpert, IODTPlatformExpert);
-+
-+static bool a6_identity(char *name,int size) {
-+	if (name==NULL || size<=0) return false;
-+	strlcpy(name,"Samsung Galaxy A6+",size);return true;
-+}
-+bool A6PLTEPlatformExpert::getModelName(char *n,int s) { return a6_identity(n,s); }
-+bool A6PLTEPlatformExpert::getMachineName(char *n,int s) { return a6_identity(n,s); }
-+bool A6PLTEPlatformExpert::getProductName(char *n,int s) { return a6_identity(n,s); }
-+bool A6PLTEPlatformExpert::getTargetName(char *n,int s) { return a6_identity(n,s); }
 +
 +static bool a6_publish_boot_hash(void)
 +{
@@ -5434,10 +5435,10 @@ index 0000000..53fd528
 +#endif
 diff --git c/iokit/Kernel/arm/A6Scanout.c w/iokit/Kernel/arm/A6Scanout.c
 new file mode 100644
-index 0000000..132edf9
+index 0000000..fc5cbb6
 --- /dev/null
 +++ w/iokit/Kernel/arm/A6Scanout.c
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,76 @@
 +/* SPDX-License-Identifier: BSD-2-Clause */
 +#include "A6Scanout.h"
 +static unsigned pixel_bytes(uint32_t format) {
@@ -5464,19 +5465,33 @@ index 0000000..132edf9
 +int a6_scanout_blit(const struct a6_scanout *src,struct a6_rect a,
 +    const struct a6_scanout *dst,struct a6_rect b,int blend,int *nonblack) {
 +    if (!a6_scanout_valid(src) || !a6_scanout_valid(dst) ||
-+        (dst->format!=1 && dst->format!=2) || a.width<=0 || a.height<=0 || b.width<=0 || b.height<=0)
++        (dst->format!=1 && dst->format!=2 && dst->format!=A6_BGRA) ||
++        a.width<=0 || a.height<=0 || b.width<=0 || b.height<=0)
 +        return 0;
++    if (src->format==A6_BGRA && dst->format==A6_BGRA && !blend && !nonblack &&
++        a.width==b.width && a.height==b.height && a.x>=0 && a.y>=0 && b.x>=0 && b.y>=0 &&
++        (int64_t)a.x+a.width<=src->width && (int64_t)a.y+a.height<=src->height &&
++        (int64_t)b.x+b.width<=dst->width && (int64_t)b.y+b.height<=dst->height) {
++        for (int32_t y=0;y<a.height;++y) {
++            __builtin_memcpy(dst->pixels+dst->offset+(uint64_t)(b.y+y)*dst->stride+(uint64_t)b.x*4,
++                src->pixels+src->offset+(uint64_t)(a.y+y)*src->stride+(uint64_t)a.x*4,(uint64_t)a.width*4);
++        }
++        return 1;
++    }
 +    int64_t left=b.x<0?0:b.x,top=b.y<0?0:b.y;
 +    int64_t right=(int64_t)b.x+b.width,bottom=(int64_t)b.y+b.height;
 +    if (right>dst->width)right=dst->width;
 +    if (bottom>dst->height)bottom=dst->height;
 +    unsigned sb=pixel_bytes(src->format),db=pixel_bytes(dst->format);
++    int scale_x=a.width!=b.width,scale_y=a.height!=b.height;
 +    int drawn=0;
 +    for (int64_t y=top;y<bottom;++y) {
-+        int64_t sy=(int64_t)a.y+((y-b.y)*a.height)/b.height;
++        int64_t ty=y-b.y;
++        int64_t sy=(int64_t)a.y+(scale_y?(ty*a.height)/b.height:ty);
 +        if (sy<0 || sy>=src->height)continue;
 +        for (int64_t x=left;x<right;++x) {
-+            int64_t sx=(int64_t)a.x+((x-b.x)*a.width)/b.width;
++            int64_t tx=x-b.x;
++            int64_t sx=(int64_t)a.x+(scale_x?(tx*a.width)/b.width:tx);
 +            if (sx<0 || sx>=src->width)continue;
 +            const uint8_t *p=src->pixels+src->offset+(uint64_t)sy*src->stride+(uint64_t)sx*sb;
 +            unsigned r,g,blue,alpha=255;
@@ -5490,9 +5505,10 @@ index 0000000..132edf9
 +                r+=((unsigned)q[ri]*(255-alpha)+127)/255;
 +                g+=((unsigned)q[1]*(255-alpha)+127)/255;
 +                blue+=((unsigned)q[bi]*(255-alpha)+127)/255;
++                if (dst->format==A6_BGRA) alpha+=((unsigned)q[3]*(255-alpha)+127)/255;
 +            }
 +            q[ri]=(uint8_t)(r>255?255:r);q[1]=(uint8_t)(g>255?255:g);q[bi]=(uint8_t)(blue>255?255:blue);
-+            if (db==4)q[3]=255;
++            if (db==4)q[3]=(uint8_t)(dst->format==A6_BGRA?alpha:255);
 +            if (nonblack && (r|g|blue))*nonblack=1;
 +            drawn=1;
 +        }
